@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -29,4 +35,16 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s . -p "test_*.py" -v
       - name: Validate price snapshot
-        run: python llm_price_compare.py validate --max-age-days 365
+        run: python llm_price_compare.py validate --max-age-days 30
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Ruff
+        run: python -m pip install --disable-pip-version-check ruff
+      - name: Check formatting and lint
+        run: ruff check . && ruff format --check .

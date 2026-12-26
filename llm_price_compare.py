@@ -10,17 +10,19 @@ import argparse
 import csv
 import io
 import json
+import math
 import sys
-from datetime import date, datetime
+from collections.abc import Iterable, Sequence
+from datetime import date
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 DATA_FILE = Path(__file__).parent / "prices.json"
 
 SORT_KEYS = ("input", "output", "blended", "context", "name")
 EXPORT_FORMATS = ("table", "json", "csv")
 
-REQUIRED_FIELDS = ("id", "provider", "input", "output", "context_k")
+REQUIRED_FIELDS = ("id", "provider", "input", "output", "context_tokens", "source")
 
 
 # --- загрузка и валидация -------------------------------------------------
@@ -36,38 +38,74 @@ def load_data(path=DATA_FILE) -> dict:
     return data
 
 
-def validate_data(data: dict) -> List[str]:
+def validate_data(data: dict) -> list[str]:
     """Возвращает список проблем в данных. Пустой список — всё в порядке."""
-    problems: List[str] = []
+    problems: list[str] = []
+    if not isinstance(data, dict):
+        return ["корень JSON должен быть объектом"]
+    models = data.get("models")
+    if not isinstance(models, list):
+        return ["поле 'models' должно быть массивом"]
+    raw_updated = data.get("updated")
+    try:
+        updated = date.fromisoformat(raw_updated)
+        if updated.isoformat() != raw_updated:
+            raise ValueError
+    except (TypeError, ValueError):
+        problems.append("поле 'updated' должно быть датой в формате YYYY-MM-DD")
+        updated = None
+    if updated is not None and updated > date.today():
+        problems.append("дата снимка 'updated' не может быть в будущем")
     seen = set()
-    for index, model in enumerate(data.get("models", []), start=1):
+    for index, model in enumerate(models, start=1):
         where = f"models[{index}]"
+        if not isinstance(model, dict):
+            problems.append(f"{where}: модель должна быть объектом")
+            continue
         for field in REQUIRED_FIELDS:
             if field not in model:
                 problems.append(f"{where}: нет обязательного поля '{field}'")
         model_id = model.get("id")
-        if model_id in seen:
+        if not isinstance(model_id, str) or not model_id.strip():
+            problems.append(f"{where}: 'id' должен быть непустой строкой")
+        elif model_id in seen:
             problems.append(f"{where}: повторяющийся id '{model_id}'")
-        seen.add(model_id)
+        if isinstance(model_id, str):
+            seen.add(model_id)
+        for field in ("provider", "source"):
+            if not isinstance(model.get(field), str) or not model[field].strip():
+                problems.append(f"{where}: '{field}' должен быть непустой строкой")
+        source = model.get("source")
+        if isinstance(source, str):
+            try:
+                parsed_source = urlsplit(source)
+                valid_source = parsed_source.scheme == "https" and bool(parsed_source.netloc)
+            except ValueError:
+                valid_source = False
+            if not valid_source:
+                problems.append(f"{where}: 'source' должен быть корректной HTTPS-ссылкой")
         for field in ("input", "output"):
             value = model.get(field)
-            if not isinstance(value, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
                 problems.append(f"{where}: '{field}' должен быть числом")
-            elif value < 0:
-                problems.append(f"{where}: отрицательная цена в '{field}'")
-        context = model.get("context_k")
-        if isinstance(context, (int, float)) and context <= 0:
-            problems.append(f"{where}: 'context_k' должен быть больше нуля")
+            elif (isinstance(value, float) and not math.isfinite(value)) or value < 0:
+                problems.append(f"{where}: '{field}' должен быть конечным неотрицательным числом")
+        context = model.get("context_tokens")
+        if isinstance(context, bool) or not isinstance(context, int) or context <= 0:
+            problems.append(f"{where}: 'context_tokens' должен быть положительным целым числом")
+        free_tier = model.get("free_tier", False)
+        if not isinstance(free_tier, bool):
+            problems.append(f"{where}: 'free_tier' должен быть логическим значением")
     return problems
 
 
-def data_age_days(data: dict, today=None) -> Optional[int]:
+def data_age_days(data: dict, today=None) -> int | None:
     """Сколько дней снимку цен. None, если дата отсутствует или битая."""
     raw = data.get("updated")
     if not raw:
         return None
     try:
-        updated = datetime.strptime(raw, "%Y-%m-%d").date()
+        updated = date.fromisoformat(raw)
     except (TypeError, ValueError):
         return None
     return ((today or date.today()) - updated).days
@@ -78,10 +116,7 @@ def data_age_days(data: dict, today=None) -> Optional[int]:
 
 def blended_cost(model: dict, in_tokens: int, out_tokens: int) -> float:
     """Стоимость запроса в USD по ценам за 1M токенов."""
-    return (
-        model["input"] * in_tokens / 1_000_000
-        + model["output"] * out_tokens / 1_000_000
-    )
+    return model["input"] * in_tokens / 1_000_000 + model["output"] * out_tokens / 1_000_000
 
 
 def fmt_price(value: float) -> str:
@@ -95,8 +130,10 @@ def fmt_tokens(count: int) -> str:
     return f"{count:,}".replace(",", " ")
 
 
-def fmt_context(context_k: int) -> str:
-    return f"{context_k // 1000}M" if context_k >= 1000 else f"{context_k}K"
+def fmt_context(context_tokens: int) -> str:
+    if context_tokens >= 1_000_000:
+        return f"{context_tokens / 1_000_000:.2f}".rstrip("0").rstrip(".") + "M"
+    return f"{round(context_tokens / 1000):,}K".replace(",", " ")
 
 
 # --- выборка --------------------------------------------------------------
@@ -105,9 +142,9 @@ def fmt_context(context_k: int) -> str:
 def filter_models(
     models: Iterable[dict],
     free_only: bool = False,
-    provider: Optional[str] = None,
-    query: Optional[str] = None,
-) -> List[dict]:
+    provider: str | None = None,
+    query: str | None = None,
+) -> list[dict]:
     """Фильтр по free-тиру, провайдеру и подстроке в id/имени провайдера."""
     selected = list(models)
     if free_only:
@@ -130,11 +167,11 @@ def sort_models(
     key: str = "input",
     in_tokens: int = 0,
     out_tokens: int = 0,
-) -> List[dict]:
+) -> list[dict]:
     if key == "name":
         return sorted(models, key=lambda m: m["id"])
     if key == "context":
-        return sorted(models, key=lambda m: m["context_k"], reverse=True)
+        return sorted(models, key=lambda m: m["context_tokens"], reverse=True)
     if key == "blended":
         return sorted(models, key=lambda m: blended_cost(m, in_tokens, out_tokens))
     if key in ("input", "output"):
@@ -145,9 +182,7 @@ def sort_models(
 # --- вывод ----------------------------------------------------------------
 
 
-def to_records(
-    models: Iterable[dict], in_tokens: int, out_tokens: int
-) -> List[Dict[str, object]]:
+def to_records(models: Iterable[dict], in_tokens: int, out_tokens: int) -> list[dict[str, object]]:
     """Плоские записи для экспорта — без вложенности."""
     records = []
     for m in models:
@@ -157,7 +192,7 @@ def to_records(
                 "provider": m["provider"],
                 "input_usd_per_1m": m["input"],
                 "output_usd_per_1m": m["output"],
-                "context_k": m["context_k"],
+                "context_tokens": m["context_tokens"],
                 "free_tier": bool(m.get("free_tier")),
                 "blended_usd": round(blended_cost(m, in_tokens, out_tokens), 6),
                 "note": m.get("note", ""),
@@ -168,8 +203,8 @@ def to_records(
 
 def render_table(
     models: Sequence[dict],
-    in_tokens: Optional[int] = None,
-    out_tokens: Optional[int] = None,
+    in_tokens: int | None = None,
+    out_tokens: int | None = None,
 ) -> str:
     show_blended = in_tokens is not None and out_tokens is not None
     head = f"{'Модель':<30} {'Провайдер':<24} {'Вход':>9} {'Выход':>9}  {'Контекст':<8}"
@@ -180,7 +215,7 @@ def render_table(
         row = (
             f"{str(m['id'])[:30]:<30} {str(m['provider'])[:24]:<24} "
             f"{fmt_price(m['input']):>9} {fmt_price(m['output']):>9}  "
-            f"{fmt_context(m['context_k']):<8}"
+            f"{fmt_context(m['context_tokens']):<8}"
         )
         if show_blended:
             row += f" {fmt_price(blended_cost(m, in_tokens, out_tokens)):>10}"
@@ -199,9 +234,7 @@ def render_csv(records: Sequence[dict]) -> str:
     if not records:
         return ""
     buffer = io.StringIO()
-    writer = csv.DictWriter(
-        buffer, fieldnames=list(records[0].keys()), lineterminator="\n"
-    )
+    writer = csv.DictWriter(buffer, fieldnames=list(records[0].keys()), lineterminator="\n")
     writer.writeheader()
     writer.writerows(records)
     return buffer.getvalue().rstrip("\n")
@@ -309,13 +342,10 @@ def cmd_compare(data: dict, args) -> int:
     rows = [
         ("Вход /1M", [fmt_price(m["input"]) for m in models]),
         ("Выход /1M", [fmt_price(m["output"]) for m in models]),
-        ("Контекст", [fmt_context(m["context_k"]) for m in models]),
+        ("Контекст", [fmt_context(m["context_tokens"]) for m in models]),
         (
             "Стоимость",
-            [
-                fmt_price(blended_cost(m, args.in_tokens, args.out_tokens))
-                for m in models
-            ],
+            [fmt_price(blended_cost(m, args.in_tokens, args.out_tokens)) for m in models],
         ),
     ]
     for label, cells in rows:
@@ -331,18 +361,38 @@ def cmd_validate(data: dict, args) -> int:
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
+    if age is None:
+        print("Не удалось определить возраст снимка.", file=sys.stderr)
+        return 1
+    print(f"Снимок от {data.get('updated')} ({age} дн. назад).")
+    if age > args.max_age_days:
+        print(
+            f"Снимок устарел: {age} дней, допустимо не более {args.max_age_days}.",
+            file=sys.stderr,
+        )
+        return 1
     print(f"Данные корректны: моделей — {len(data['models'])}.")
-    if age is not None:
-        print(f"Снимок от {data.get('updated')} ({age} дн. назад).")
-        if age > args.max_age_days:
-            print(
-                f"Внимание: снимку больше {args.max_age_days} дней — цены могли измениться.",
-                file=sys.stderr,
-            )
     return 0
 
 
 # --- CLI ------------------------------------------------------------------
+
+
+def nonnegative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("ожидалось целое число") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("значение не может быть отрицательным")
+    return parsed
+
+
+def positive_int(value: str) -> int:
+    parsed = nonnegative_int(value)
+    if parsed == 0:
+        raise argparse.ArgumentTypeError("значение должно быть больше нуля")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -354,8 +404,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def add_volume(sp):
-        sp.add_argument("--in", dest="in_tokens", type=int, default=1_000_000)
-        sp.add_argument("--out", dest="out_tokens", type=int, default=500_000)
+        sp.add_argument("--in", dest="in_tokens", type=nonnegative_int, default=1_000_000)
+        sp.add_argument("--out", dest="out_tokens", type=nonnegative_int, default=500_000)
 
     sp = sub.add_parser("list", help="список моделей с фильтрами и сортировкой")
     add_volume(sp)
@@ -368,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("top", help="самые дешёвые под ваш объём")
     add_volume(sp)
-    sp.add_argument("-n", type=int, default=3)
+    sp.add_argument("-n", type=positive_int, default=3)
     sp.add_argument("--free", action="store_true")
     sp.set_defaults(func=cmd_top)
 
@@ -385,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_compare)
 
     sp = sub.add_parser("validate", help="проверить prices.json")
-    sp.add_argument("--max-age-days", type=int, default=90)
+    sp.add_argument("--max-age-days", type=nonnegative_int, default=30)
     sp.set_defaults(func=cmd_validate)
 
     return parser
@@ -398,6 +448,12 @@ def main(argv=None) -> int:
         data = load_data(args.data)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Не удалось прочитать данные: {exc}", file=sys.stderr)
+        return 2
+    problems = validate_data(data)
+    if problems and args.cmd != "validate":
+        print("Некорректный файл цен:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
         return 2
     return args.func(data, args) or 0
 
