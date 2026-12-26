@@ -4,9 +4,9 @@
 ![python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-CLI для сравнения цен LLM API между провайдерами: DeepSeek, Groq, Google AI Studio, Moonshot AI (Kimi K3), OpenRouter.
+CLI без зависимостей для сравнения цен LLM API по проверяемому снимку с публичными ссылками на источники.
 
-Без зависимостей и без сетевых запросов — считает по снимку цен из `prices.json` (USD за 1M токенов, снимок на **2026-09-24**). Провайдеры меняют цены; перед пополнением сверяйтесь с их страницами, а `validate` подскажет, когда снимок устарел.
+Программа не обращается в сеть. Она рассчитывает стоимость по `prices.json` (USD за 1M токенов; снимок проверен **2026-12-26**). У каждой строки есть ссылка на прайс провайдера. Перед оплатой сверяйте цену и условия на исходной странице: бесплатные квоты, кэширование, batch и дополнительные инструменты могут менять итоговый счёт.
 
 ## Возможности
 
@@ -14,7 +14,7 @@ CLI для сравнения цен LLM API между провайдерами
 - **`top`** — самые дешёвые варианты под конкретный объём токенов
 - **`cost`** — построчный расчёт стоимости одной модели с примечанием провайдера
 - **`compare`** — несколько моделей бок о бок, включая итоговую стоимость
-- **`validate`** — проверка целостности `prices.json` и свежести снимка (CI-friendly, код возврата 1 при ошибках)
+- **`validate`** — проверка структуры, чисел, дат, источников и возраста снимка; устаревшие данные завершаются с кодом 1
 - **Экспорт** `--format json|csv` для `list` и `compare` — удобно для скриптов и таблиц
 - **Фильтры** `--free`, `--provider`, `--query`
 
@@ -43,12 +43,10 @@ llm-price-compare list
 ```
 Модель                         Провайдер                     Вход     Выход  Контекст      Итого
 ------------------------------------------------------------------------------------------------
-moonshotai/kimi-k3:free        OpenRouter                    free      free  1M             free
-llama-3.3-70b-versatile        Groq                         $0.05     $0.08  128K          $0.09  free-tier
-deepseek-v4-flash              DeepSeek (direct)            $0.14     $0.28  128K          $0.28
-gemini-flash-lite              Google AI Studio             $0.30     $2.50  1M            $1.55  free-tier
-kimi-k3                        Moonshot AI (direct)         $3.00    $15.00  1M           $10.50
-moonshotai/kimi-k3             OpenRouter                   $3.30    $16.50  1M           $11.55
+openai/gpt-oss-20b             GroqCloud                     $0.17     $0.36  131K          $0.35  free-tier
+gemini-3.1-flash-lite          Google AI Studio              $0.25     $1.50  1.05M         $1.00  free-tier
+deepseek-flash                 DeepSeek API                  $0.30     $1.20  1.05M         $0.90
+openai/gpt-oss-120b            GroqCloud                     $0.33     $0.71  131K          $0.69  free-tier
 ```
 
 Колонка «Итого» считается для объёма по умолчанию — 1M входных и 0.5M выходных токенов. Меняется флагами `--in` / `--out`.
@@ -61,13 +59,13 @@ llm-price-compare top -n 3 --in 2000000 --out 1000000
 llm-price-compare list --free
 
 # точная стоимость одной модели
-llm-price-compare cost --model kimi-k3 --in 500000 --out 200000
+llm-price-compare cost --model gemini-3.1-flash-lite --in 500000 --out 200000
 
 # сравнение и выгрузка в CSV
-llm-price-compare compare deepseek-v4-flash kimi-k3 --format csv > prices.csv
+llm-price-compare compare deepseek-flash openai/gpt-oss-20b --format csv > prices.csv
 
 # проверка данных (в CI падает с кодом 1, если что-то не так)
-llm-price-compare validate --max-age-days 90
+llm-price-compare validate --max-age-days 30
 ```
 
 ## Команды
@@ -78,7 +76,7 @@ llm-price-compare validate --max-age-days 90
 | `top` | самые дешёвые под объём | `-n`, `--in`, `--out`, `--free` |
 | `cost` | стоимость одной модели | `--model`, `--in`, `--out`, `--format table\|json` |
 | `compare` | сравнение 2+ моделей | позиционные id, `--format` |
-| `validate` | проверка `prices.json` | `--max-age-days` |
+| `validate` | проверка `prices.json`; возвращает 1, если снимок устарел | `--max-age-days` (по умолчанию 30) |
 
 Общий флаг `--data PATH` подставляет другой файл цен — удобно для экспериментов и тестов.
 
@@ -88,24 +86,33 @@ llm-price-compare validate --max-age-days 90
 
 ```json
 {
-  "updated": "2026-09-24",
+  "updated": "2026-12-26",
   "currency": "USD",
   "unit": "per 1M tokens",
   "models": [
     {
-      "id": "deepseek-v4-flash",
-      "provider": "DeepSeek (direct)",
-      "input": 0.14,
-      "output": 0.28,
-      "context_k": 128,
+      "id": "deepseek-flash",
+      "provider": "DeepSeek API",
+      "input": 0.3,
+      "output": 1.2,
+      "context_tokens": 1048576,
       "free_tier": false,
-      "note": "самый дешёвый рабочий вариант; оплата картой US проверялась 2026-09-24"
+      "note": "Пиковая цена; вне пиковых часов тариф вдвое ниже.",
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/"
     }
   ]
 }
 ```
 
-Обязательные поля: `id`, `provider`, `input`, `output`, `context_k`. `free_tier` и `note` — опциональные.
+Обязательные поля: `id`, `provider`, `input`, `output`, `context_tokens`, `source`. `free_tier` и `note` — опциональные. `context_tokens` хранит точное число токенов, цены должны быть конечными неотрицательными числами, а `updated` — дата `YYYY-MM-DD` не в будущем.
+
+## Проверенные источники
+
+Цены в снимке сверяются вручную по официальным прайс-страницам. Для моделей на Groq указана цена GroqCloud, а не цена самостоятельного запуска модели. Это не live feed и не гарантия доступности бесплатной квоты.
+
+- [DeepSeek API pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+- [Google Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
+- [Groq supported models and pricing](https://console.groq.com/docs/models)
 
 ## Разработка
 
@@ -113,7 +120,7 @@ llm-price-compare validate --max-age-days 90
 python -m unittest discover -s . -p "test_*.py" -v
 ```
 
-23 теста, без внешних зависимостей. CI гоняет их на Python 3.9, 3.11 и 3.13 и дополнительно вызывает `validate`.
+Тесты используют только стандартную библиотеку Python. CI запускает их на Python 3.9, 3.11 и 3.13, проверяет стиль и выполняет строгую проверку свежести цен. Ежедневный запуск CI обнаруживает истёкший снимок даже без новых коммитов.
 
 ## Дорожная карта
 
